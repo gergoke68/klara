@@ -1,84 +1,90 @@
 """
-Gemini Live API client for real-time voice interaction.
-Uses WebSocket-based bidirectional streaming for low-latency audio.
+Gemini Live API client for real-time voice interaction (Gemini 3.8 Live).
+Uses WebSocket-based bidirectional streaming with non-blocking async tool execution.
 """
 
 import asyncio
-import logging
 import datetime
-from typing import Optional, Callable, Any
+import logging
+from typing import Any, Callable, Optional
 
 from google import genai
 from google.genai import types
 
-from config import GeminiConfig
-from tools import TOOL_DEFINITIONS, execute_tool
 from audio_bridge import AudioBridge
+from config import GeminiConfig
+from tools import execute_tool, get_tool_declarations
 
 logger = logging.getLogger(__name__)
 
 
 class GeminiVoiceClient:
     """
-    Client for Gemini Live API with real-time audio streaming and function calling.
+    Client for Gemini Live API with real-time audio streaming and async function calling.
     """
-    
-    def __init__(self, config: GeminiConfig, audio_bridge: AudioBridge):
-        """
-        Initialize the Gemini voice client.
-        
-        Args:
-            config: Gemini configuration.
-            audio_bridge: Audio bridge for format conversion.
-        """
+
+    def __init__(
+        self,
+        config: GeminiConfig,
+        audio_bridge: AudioBridge,
+        on_interrupted: Optional[Callable[[], None]] = None,
+        call_context: Optional[str] = None,
+        initial_prompt: Optional[str] = None,
+    ):
         self.config = config
         self.audio_bridge = audio_bridge
+        self.on_interrupted = on_interrupted
+        self.call_context = call_context
+        self.initial_prompt = initial_prompt
         self._client: Optional[genai.Client] = None
         self._session = None
         self._running = False
-        self._tasks: list[asyncio.Task] = []
-        
+        self._tool_tasks: set[asyncio.Task] = set()
+
         logger.info(f"GeminiVoiceClient initialized with model: {config.model}")
-    
+
     def _create_client(self) -> genai.Client:
         """Create and return a Gemini client configured for Live API."""
-        return genai.Client(
-            api_key=self.config.api_key,
-            http_options={"api_version": "v1alpha"}
-        )
-    
-    def _create_live_config(self) -> dict:
-        """Create the Live API configuration."""
-        # Inject current time into system instruction for context
+        return genai.Client(api_key=self.config.api_key)
+
+    def _create_live_config(self) -> types.LiveConnectConfig:
+        """Create the Live API configuration for Gemini 3.8 Live."""
         current_time = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-        system_instruction = f"{self.config.system_instruction}\n\nCurrent session start time: {current_time}"
-        
-        return {
-            "response_modalities": ["AUDIO"],
-            "system_instruction": system_instruction,
-            "tools": [{"function_declarations": TOOL_DEFINITIONS}],
-            "generation_config": {
-                "speech_config": {
-                    "voice_config": {
-                        "prebuilt_voice_config": {
-                            "voice_name": self.config.voice_name
-                        }
-                    }
-                }
-            }
-        }
-    
+        instruction_parts = [
+            self.config.system_instruction,
+            f"Current session start time: {current_time}",
+        ]
+        if self.call_context:
+            instruction_parts.append(f"Call instructions / goal:\n{self.call_context}")
+
+        return types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            system_instruction=types.Content(
+                parts=[types.Part(text="\n\n".join(instruction_parts))]
+            ),
+            tools=[types.Tool(function_declarations=get_tool_declarations())],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=self.config.voice_name
+                    )
+                )
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
+
     async def start_session(self) -> None:
         """Start a new Gemini Live API session."""
         if self._running:
             logger.warning("Session already running")
             return
-        
+
         self._client = self._create_client()
         self._running = True
-        
-        logger.info("Starting Gemini Live API session...")
-        
+
+        logger.info(f"Starting Gemini Live API session ({self.config.model})...")
+
         try:
             async with self._client.aio.live.connect(
                 model=self.config.model,
@@ -86,19 +92,16 @@ class GeminiVoiceClient:
             ) as session:
                 self._session = session
                 logger.info("Connected to Gemini Live API")
-                
-                # Send initial prompt to trigger greeting
-                await session.send_client_content(
-                    turns=[{"role": "user", "parts": [{"text": "A hívás most kapcsolódott. Köszöntsd a hívót!"}]}],
-                    turn_complete=True
-                )
-                logger.info("Sent initial greeting prompt")
-                
-                # Start send and receive tasks
+
+                prompt = self.initial_prompt or self.config.initial_greeting
+                if prompt:
+                    await session.send_realtime_input(text=prompt)
+                    logger.info("Sent initial greeting prompt")
+
                 async with asyncio.TaskGroup() as tg:
                     tg.create_task(self._send_audio_loop())
                     tg.create_task(self._receive_response_loop())
-                    
+
         except asyncio.CancelledError:
             logger.info("Gemini session cancelled")
         except Exception as e:
@@ -107,37 +110,38 @@ class GeminiVoiceClient:
         finally:
             self._running = False
             self._session = None
+            for task in list(self._tool_tasks):
+                task.cancel()
+            self._tool_tasks.clear()
             logger.info("Gemini session ended")
-    
+
     async def stop_session(self) -> None:
         """Stop the current session."""
         self._running = False
-        for task in self._tasks:
+        for task in list(self._tool_tasks):
             task.cancel()
-        self._tasks.clear()
+        self._tool_tasks.clear()
         logger.info("Gemini session stop requested")
-    
+
     async def _send_audio_loop(self) -> None:
         """Continuously send audio from the bridge to Gemini."""
         logger.debug("Starting audio send loop")
-        
+
         while self._running and self._session:
             try:
-                # Get audio from the bridge (resampled from SIP)
                 audio_data = await asyncio.wait_for(
                     self.audio_bridge.get_for_gemini(),
-                    timeout=0.1
+                    timeout=0.1,
                 )
-                
+
                 if audio_data and self._session:
-                    # Send as realtime audio input
                     await self._session.send_realtime_input(
-                        audio={
-                            "data": audio_data,
-                            "mime_type": "audio/pcm"
-                        }
+                        audio=types.Blob(
+                            data=audio_data,
+                            mime_type=f"audio/pcm;rate={self.config.send_sample_rate}",
+                        )
                     )
-                    
+
             except asyncio.TimeoutError:
                 continue
             except asyncio.CancelledError:
@@ -145,99 +149,84 @@ class GeminiVoiceClient:
             except Exception as e:
                 logger.error(f"Error sending audio to Gemini: {e}")
                 await asyncio.sleep(0.1)
-        
+
         logger.debug("Audio send loop ended")
-    
+
     async def _receive_response_loop(self) -> None:
         """Receive and process responses from Gemini."""
         logger.debug("Starting response receive loop")
-        
+
         while self._running and self._session:
             try:
-                turn = self._session.receive()
-                
-                async for response in turn:
+                async for response in self._session.receive():
                     await self._handle_response(response)
-                    
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error receiving from Gemini: {e}")
                 await asyncio.sleep(0.1)
-        
+
         logger.debug("Response receive loop ended")
-    
+
     async def _handle_response(self, response: Any) -> None:
-        """Handle a single response from Gemini."""
-        # Check for audio content
-        if response.server_content and response.server_content.model_turn:
-            for part in response.server_content.model_turn.parts:
-                # Handle audio output
-                if hasattr(part, 'inline_data') and part.inline_data:
-                    if hasattr(part.inline_data, 'data') and part.inline_data.data:
+        """Handle a single response event from Gemini."""
+        content = response.server_content
+        if content:
+            # Handle barge-in / interruption by clearing queued playback audio
+            if getattr(content, "interrupted", False):
+                logger.info("Caller interrupted Gemini — clearing playback queue")
+                if self.on_interrupted:
+                    self.on_interrupted()
+
+            if content.model_turn:
+                for part in content.model_turn.parts:
+                    if part.inline_data and part.inline_data.data:
                         audio_data = part.inline_data.data
                         if isinstance(audio_data, bytes) and len(audio_data) > 0:
-                            logger.info(f"Received {len(audio_data)} bytes of audio from Gemini")
                             await self.audio_bridge.enqueue_from_gemini(audio_data)
-                        else:
-                            logger.warning(f"Received non-bytes or empty audio: {type(audio_data)}")
-                
-                # Handle text (for logging/debugging - this is "thinking" output)
-                if hasattr(part, 'text') and part.text:
-                    logger.info(f"Gemini text: {part.text}")
-        
-        # Check for tool calls
+                    if part.text:
+                        logger.debug(f"Gemini text: {part.text}")
+
+            if getattr(content, "input_transcription", None) and content.input_transcription.text:
+                logger.info(f"Caller: {content.input_transcription.text}")
+            if getattr(content, "output_transcription", None) and content.output_transcription.text:
+                logger.info(f"Klara: {content.output_transcription.text}")
+
         if response.tool_call:
-            await self._handle_tool_call(response.tool_call)
-    
-    async def _handle_tool_call(self, tool_call: Any) -> None:
-        """Handle a function call request from Gemini."""
-        for function_call in tool_call.function_calls:
-            name = function_call.name
-            args = dict(function_call.args) if function_call.args else {}
-            call_id = function_call.id  # Capture the ID
-            
-            logger.info(f"Gemini requested tool call: {name}({args}) [id={call_id}]")
-            
-            try:
-                # Execute the tool
-                result = execute_tool(name, args)
-                
-                # Send the result back to Gemini
-                if self._session:
-                    await self._session.send_tool_response(
-                        function_responses=[
-                            types.FunctionResponse(
-                                id=call_id,  # Include ID
-                                name=name,
-                                response={"result": result}
-                            )
-                        ]
+            for function_call in response.tool_call.function_calls:
+                task = asyncio.create_task(self._run_tool_and_respond(function_call))
+                self._tool_tasks.add(task)
+                task.add_done_callback(self._tool_tasks.discard)
+
+    async def _run_tool_and_respond(self, function_call: Any) -> None:
+        """Run a tool off the event loop so audio streaming never stalls."""
+        name = function_call.name
+        args = dict(function_call.args) if function_call.args else {}
+        call_id = function_call.id
+
+        logger.info(f"Gemini requested tool call: {name}({args}) [id={call_id}]")
+
+        try:
+            result = await asyncio.to_thread(execute_tool, name, args)
+            response_payload = {"result": result}
+        except Exception as e:
+            logger.error(f"Tool execution error: {e}")
+            response_payload = {"error": str(e)}
+
+        if self._session and self._running:
+            await self._session.send_tool_response(
+                function_responses=[
+                    types.FunctionResponse(
+                        id=call_id,
+                        name=name,
+                        response=response_payload,
                     )
-                    logger.info(f"Tool {name} result sent to Gemini: {result}")
-                    
-            except Exception as e:
-                logger.error(f"Tool execution error: {e}")
-                # Send error response
-                if self._session:
-                    await self._session.send_tool_response(
-                        function_responses=[
-                            types.FunctionResponse(
-                                id=call_id,  # Include ID
-                                name=name,
-                                response={"error": str(e)}
-                            )
-                        ]
-                    )
+                ]
+            )
+            logger.info(f"Tool {name} result sent to Gemini")
 
 
 async def run_gemini_session(config: GeminiConfig, audio_bridge: AudioBridge) -> None:
-    """
-    Convenience function to run a Gemini voice session.
-    
-    Args:
-        config: Gemini configuration.
-        audio_bridge: Audio bridge for format conversion.
-    """
+    """Convenience function to run a Gemini voice session."""
     client = GeminiVoiceClient(config, audio_bridge)
     await client.start_session()

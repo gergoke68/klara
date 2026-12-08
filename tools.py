@@ -1,138 +1,165 @@
 """
-Function calling tools for Gemini.
-These functions can be invoked by the AI during conversations.
+Function calling tools for Gemini Live.
+Delegates real assistant actions (calendar, email, memory, tasks) to Hermes Agent.
 """
 
+import datetime
 import json
 import logging
-from typing import Any
+from typing import Any, Callable, Optional
+
+import httpx
+from google.genai import types
+
+from config import HermesConfig
 
 logger = logging.getLogger(__name__)
 
+_hermes_config: Optional[HermesConfig] = None
 
-def get_service_status() -> str:
+
+def configure_hermes(config: HermesConfig) -> None:
+    """Configure the Hermes Agent API connection used by tools."""
+    global _hermes_config
+    _hermes_config = config
+    if config.enabled:
+        logger.info(f"Hermes tool bridge enabled -> {config.api_url}")
+    else:
+        logger.warning("HERMES_API_URL is not set; ask_hermes tool will be unavailable")
+
+
+def ask_hermes(task: str) -> str:
     """
-    Get the current status of all monitored services.
-    
+    Delegate a request to Hermes Agent (calendar, email, reminders, memory, web checks).
+
+    Args:
+        task: Clear description of what the user wants Hermes to check or do.
+
     Returns:
-        JSON string containing service statuses.
+        Hermes' concise spoken-friendly response.
     """
-    logger.info("Tool called: get_service_status()")
-    
-    # Hardcoded status as per requirements
-    status = {
-        "server_1": "online",
-        "database": "online",
-        "uptime": "99%"
+    logger.info(f"Tool called: ask_hermes(task={task!r})")
+
+    if not _hermes_config or not _hermes_config.enabled:
+        return "Hermes is not connected right now. Please check HERMES_API_URL."
+
+    url = f"{_hermes_config.api_url}/v1/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if _hermes_config.api_key:
+        headers["Authorization"] = f"Bearer {_hermes_config.api_key}"
+
+    payload = {
+        "model": _hermes_config.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are answering a live phone call through Klara. "
+                    "Reply concisely in plain spoken sentences — no markdown, bullet lists, or raw URLs."
+                ),
+            },
+            {"role": "user", "content": task},
+        ],
     }
-    
-    result = json.dumps(status, ensure_ascii=False)
-    logger.debug(f"Service status: {result}")
-    return result
+
+    try:
+        with httpx.Client(timeout=_hermes_config.timeout) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+            return (content or "").strip() or "Done."
+    except httpx.TimeoutException:
+        logger.error("Timed out waiting for Hermes Agent")
+        return "Hermes took too long to respond. Please try again in a moment."
+    except Exception as e:
+        logger.error(f"Hermes API call failed: {e}")
+        return f"Could not reach Hermes: {e}"
 
 
 def set_reminder(text: str) -> str:
-    """
-    Set a reminder with the given text.
-    
-    Args:
-        text: The reminder text to set.
-        
-    Returns:
-        "Success" if the reminder was set successfully.
-    """
+    """Save a reminder via Hermes if connected, otherwise log locally."""
     logger.info(f"Tool called: set_reminder(text={text!r})")
-    
-    # Print to console as per requirements
+    if _hermes_config and _hermes_config.enabled:
+        return ask_hermes(f"Save this reminder for me: {text}")
     print(f"Reminder set: {text}")
-    
-    return "Success"
+    return "Reminder noted."
 
-
-import datetime
 
 def get_current_time() -> str:
-    """
-    Get the current date and time.
-    
-    Returns:
-        The current date and time in ISO format.
-    """
+    """Get the current local date and time."""
     logger.info("Tool called: get_current_time()")
     now = datetime.datetime.now().astimezone()
-    result = now.strftime("%Y-%m-%d %H:%M:%S %Z")
-    logger.debug(f"Current time: {result}")
-    return result
+    return now.strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
-# Tool definitions for Gemini API
-# These follow the function declaration format expected by Gemini
-TOOL_DEFINITIONS = [
-    {
-        "name": "get_service_status",
-        "description": "Get the current status of all monitored services including servers and database. Use this when the user asks about service health, server status, or system uptime.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": []
-        }
-    },
-    {
-        "name": "set_reminder",
-        "description": "Set a reminder with the given text. Use this when the user wants to be reminded about something.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {
-                    "type": "string",
-                    "description": "The reminder text describing what the user wants to be reminded about."
-                }
+def get_tool_declarations() -> list[types.FunctionDeclaration]:
+    """Build Gemini 3.8 Live non-blocking function declarations."""
+    return [
+        types.FunctionDeclaration(
+            name="ask_hermes",
+            description=(
+                "Ask the user's personal AI assistant Hermes to check calendars, schedule or modify meetings, "
+                "read or draft emails, check on ongoing tasks/watchlists, search the web, or recall personal memory. "
+                "Use this for any real-world action or personal information lookup."
+            ),
+            behavior="NON_BLOCKING",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "task": {
+                        "type": "STRING",
+                        "description": "Clear, complete description of what Hermes should look up or do.",
+                    }
+                },
+                "required": ["task"],
             },
-            "required": ["text"]
-        }
-    },
-    {
-        "name": "get_current_time",
-        "description": "Get the current date and time. Use this when the user asks for the time, date, or day of the week.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": []
-        }
-    }
-]
+        ),
+        types.FunctionDeclaration(
+            name="set_reminder",
+            description="Save a reminder for the user.",
+            behavior="NON_BLOCKING",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "text": {
+                        "type": "STRING",
+                        "description": "What the user wants to be reminded about, including any time/date.",
+                    }
+                },
+                "required": ["text"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="get_current_time",
+            description="Get the current date, time, and timezone.",
+            behavior="NON_BLOCKING",
+            parameters={
+                "type": "OBJECT",
+                "properties": {},
+                "required": [],
+            },
+        ),
+    ]
 
 
-# Mapping of function names to actual callables
-TOOL_FUNCTIONS: dict[str, callable] = {
-    "get_service_status": get_service_status,
+TOOL_FUNCTIONS: dict[str, Callable[..., str]] = {
+    "ask_hermes": ask_hermes,
     "set_reminder": set_reminder,
     "get_current_time": get_current_time,
 }
 
 
 def execute_tool(name: str, args: dict[str, Any]) -> str:
-    """
-    Execute a tool by name with the given arguments.
-    
-    Args:
-        name: The name of the tool to execute.
-        args: Dictionary of arguments to pass to the tool.
-        
-    Returns:
-        The result of the tool execution as a string.
-        
-    Raises:
-        ValueError: If the tool name is not recognized.
-    """
+    """Execute a tool by name with the given arguments."""
     if name not in TOOL_FUNCTIONS:
         error_msg = f"Unknown tool: {name}"
         logger.error(error_msg)
         raise ValueError(error_msg)
-    
+
     func = TOOL_FUNCTIONS[name]
     logger.debug(f"Executing tool {name} with args: {args}")
-    
+
     try:
         result = func(**args)
         logger.debug(f"Tool {name} returned: {result}")

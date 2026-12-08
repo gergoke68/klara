@@ -45,8 +45,9 @@ class SipConfig:
 class GeminiConfig:
     """Google Gemini API settings."""
     api_key: str
-    model: str = "gemini-2.0-flash-exp"
+    model: str = "gemini-3.8-live"
     voice_name: str = "Aoede"
+    initial_greeting: str = "A hívás most kapcsolódott. Köszöntsd a hívót!"
     
     # Audio format settings (fixed for Gemini Live API)
     send_sample_rate: int = 16000  # Input to Gemini
@@ -59,7 +60,10 @@ class GeminiConfig:
 
     @classmethod
     def load_instruction(cls) -> str:
-        """Load system instruction from file."""
+        """Load system instruction from file or env."""
+        env_instruction = os.getenv("SYSTEM_INSTRUCTION", "").strip()
+        if env_instruction:
+            return env_instruction
         try:
             path = Path(__file__).parent / "system_instruction.txt"
             if path.exists():
@@ -69,10 +73,34 @@ class GeminiConfig:
         
         # Fallback default
         return (
-            "You are a helpful Hungarian home assistant. "
-            "You are concise and witty. "
-            "Always respond in Hungarian."
+            "You are Klara, a helpful personal voice assistant connected to Hermes. "
+            "Be concise, natural, and conversational — responses are spoken aloud over the phone. "
+            "Whenever the caller asks to check calendars, schedule calls, read or send emails, "
+            "check on tasks, or save reminders, use the ask_hermes tool. "
+            "Respond in the same language the caller speaks."
         )
+
+
+@dataclass
+class HermesConfig:
+    """Hermes Agent OpenAI-compatible API connection settings."""
+    api_url: str = ""
+    api_key: str = ""
+    model: str = "hermes-agent"
+    timeout: float = 60.0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.api_url.strip())
+
+
+@dataclass
+class ControlApiConfig:
+    """Local HTTP control server for outbound calls triggered by Hermes."""
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8765
+    api_key: str = ""
 
 
 @dataclass
@@ -80,6 +108,8 @@ class Config:
     """Main configuration container."""
     sip: SipConfig
     gemini: GeminiConfig
+    hermes: HermesConfig
+    control_api: ControlApiConfig
     log_level: str = "INFO"
     
     def __post_init__(self):
@@ -120,14 +150,34 @@ class Config:
         
         gemini = GeminiConfig(
             api_key=required["GEMINI_API_KEY"],
-            model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash-exp"),
+            model=os.getenv("GEMINI_MODEL", "gemini-3.8-live"),
             system_instruction=GeminiConfig.load_instruction(),
             voice_name=os.getenv("GEMINI_VOICE_NAME", "Aoede"),
+            initial_greeting=os.getenv(
+                "INITIAL_GREETING",
+                "A hívás most kapcsolódott. Köszöntsd a hívót!",
+            ),
+        )
+
+        hermes = HermesConfig(
+            api_url=os.getenv("HERMES_API_URL", "").rstrip("/"),
+            api_key=os.getenv("HERMES_API_KEY", ""),
+            model=os.getenv("HERMES_MODEL", "hermes-agent"),
+            timeout=float(os.getenv("HERMES_TIMEOUT", "60")),
+        )
+
+        control_api = ControlApiConfig(
+            enabled=os.getenv("KLARA_CONTROL_ENABLED", "true").lower() in ("1", "true", "yes"),
+            host=os.getenv("KLARA_CONTROL_HOST", "127.0.0.1"),
+            port=int(os.getenv("KLARA_CONTROL_PORT", "8765")),
+            api_key=os.getenv("KLARA_API_KEY") or hermes.api_key,
         )
         
         return cls(
             sip=sip,
             gemini=gemini,
+            hermes=hermes,
+            control_api=control_api,
             log_level=os.getenv("LOG_LEVEL", "INFO"),
         )
     
@@ -138,6 +188,9 @@ class Config:
             f"  sip=SipConfig(extension={self.sip.extension!r}, "
             f"server={self.sip.server!r}, port={self.sip.port}),\n"
             f"  gemini=GeminiConfig(model={self.gemini.model!r}, voice={self.gemini.voice_name!r}),\n"
+            f"  hermes=HermesConfig(enabled={self.hermes.enabled}, url={self.hermes.api_url!r}),\n"
+            f"  control_api=ControlApiConfig(enabled={self.control_api.enabled}, "
+            f"host={self.control_api.host!r}, port={self.control_api.port}),\n"
             f"  log_level={self.log_level!r}\n"
             f")"
         )

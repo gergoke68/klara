@@ -351,6 +351,7 @@ class SipClient:
         self._transport_id: Optional[int] = None
         self._running = False
         self._worker_thread: Optional[threading.Thread] = None
+        self._command_queue: Queue = Queue()
         
         logger.info(f"SipClient initialized for {config.extension}@{config.server}")
     
@@ -490,6 +491,14 @@ class SipClient:
         
         while self._running:
             try:
+                # Process any queued outbound dial / hangup commands on the PJSIP worker thread
+                while True:
+                    try:
+                        cmd, arg = self._command_queue.get_nowait()
+                    except Empty:
+                        break
+                    self._execute_command(cmd, arg)
+
                 # Handle PJSUA2 events (100ms timeout)
                 self._endpoint.libHandleEvents(100)
             except Exception as e:
@@ -497,6 +506,53 @@ class SipClient:
                     logger.error(f"Error in SIP worker loop: {e}")
         
         logger.debug("SIP worker thread ended")
+
+    def _execute_command(self, cmd: str, arg: object) -> None:
+        """Execute a PJSUA2 command on the PJSIP-registered worker thread."""
+        if not self._account:
+            logger.warning(f"Cannot execute {cmd}: SIP account not initialized")
+            return
+
+        if cmd == "dial":
+            target = str(arg).strip()
+            dest_uri = target if target.startswith("sip:") else f"sip:{target}@{self.config.server}"
+            logger.info(f"Placing outbound call to {dest_uri}")
+            try:
+                self._account.audio_port = AudioMediaPort(
+                    audio_bridge=self.audio_bridge,
+                    loop=self.loop,
+                    frame_time_ms=20,
+                    sample_rate=8000,
+                )
+                call = SipCall(self._account)
+                self._account.current_call = call
+                call_prm = pj.CallOpParam(True)
+                call.makeCall(dest_uri, call_prm)
+                logger.info(f"Outbound call initiated -> {dest_uri}")
+            except Exception as e:
+                logger.error(f"Failed to place outbound call to {dest_uri}: {e}")
+
+        elif cmd == "hangup":
+            call = self._account.current_call
+            if call:
+                try:
+                    call_prm = pj.CallOpParam()
+                    call.hangup(call_prm)
+                    logger.info("Hangup sent for active call")
+                except Exception as e:
+                    logger.error(f"Error hanging up call: {e}")
+
+    def make_call(self, target: str) -> None:
+        """Queue an outbound SIP call (thread-safe)."""
+        if not self.is_registered:
+            raise RuntimeError("SIP client is not registered")
+        if self.current_call and self.current_call._connected:
+            raise RuntimeError("A call is already active")
+        self._command_queue.put(("dial", target))
+
+    def hangup_current_call(self) -> None:
+        """Queue hangup of the current SIP call (thread-safe)."""
+        self._command_queue.put(("hangup", None))
     
     @property
     def is_registered(self) -> bool:
