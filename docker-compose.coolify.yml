@@ -34,6 +34,7 @@ services:
       - HERMES_REDACT_SECRETS=true
       - HERMES_UID=1000
       - HERMES_GID=1000
+      - 'TZ=${TZ:-Europe/Budapest}'
       - 'HERMES_ENABLE_PROJECT_PLUGINS=${HERMES_ENABLE_PROJECT_PLUGINS:-true}'
       - 'HERMES_ALLOW_PRIVATE_URLS=${HERMES_ALLOW_PRIVATE_URLS:-false}'
       # Internal OpenAI-compatible API server for Klara -> Hermes tool calls
@@ -88,6 +89,7 @@ services:
       - 'KLARA_CONTROL_HOST=0.0.0.0'
       - 'KLARA_CONTROL_PORT=8765'
       - 'KLARA_API_KEY=${HERMES_API_KEY}'
+      - 'TZ=${TZ:-Europe/Budapest}'
       - 'LOG_LEVEL=${LOG_LEVEL:-INFO}'
 
 volumes:

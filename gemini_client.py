@@ -13,7 +13,7 @@ from google.genai import types
 
 from audio_bridge import AudioBridge
 from config import GeminiConfig
-from tools import execute_tool, get_tool_declarations
+from tools import execute_tool, format_local_now, get_tool_declarations
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,10 @@ class GeminiVoiceClient:
 
     def _create_live_config(self) -> types.LiveConnectConfig:
         """Create the Live API configuration for Gemini 3.8 Live."""
-        current_time = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        current_time = format_local_now()
         instruction_parts = [
             self.config.system_instruction,
-            f"Current session start time: {current_time}",
+            f"Pontos jelenlegi dátum, nap és idő: {current_time}",
         ]
         if self.call_context:
             instruction_parts.append(f"Call instructions / goal:\n{self.call_context}")

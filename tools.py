@@ -6,8 +6,10 @@ Delegates real assistant actions (calendar, email, memory, tasks) to Hermes Agen
 import datetime
 import json
 import logging
+import os
 import threading
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 from google.genai import types
@@ -15,6 +17,30 @@ from google.genai import types
 from config import HermesConfig
 
 logger = logging.getLogger(__name__)
+
+HU_WEEKDAYS = [
+    "hétfő",
+    "kedd",
+    "szerda",
+    "csütörtök",
+    "péntek",
+    "szombat",
+    "vasárnap",
+]
+
+
+def format_local_now() -> str:
+    """Return accurate local date, Hungarian+English weekday, and time (default Europe/Budapest)."""
+    tz_name = os.getenv("TZ", "Europe/Budapest").strip() or "Europe/Budapest"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = datetime.timezone.utc
+        tz_name = "UTC"
+    now = datetime.datetime.now(tz)
+    hu_day = HU_WEEKDAYS[now.weekday()]
+    en_day = now.strftime("%A")
+    return f"{now.strftime('%Y-%m-%d')} {hu_day} ({en_day}), {now.strftime('%H:%M:%S %Z')} [{tz_name}]"
 
 _hermes_config: Optional[HermesConfig] = None
 _hangup_callback: Optional[Callable[[], None]] = None
@@ -114,10 +140,9 @@ def set_reminder(text: str) -> str:
 
 
 def get_current_time() -> str:
-    """Get the current local date and time."""
+    """Get the current local date, weekday, and time."""
     logger.info("Tool called: get_current_time()")
-    now = datetime.datetime.now().astimezone()
-    return now.strftime("%Y-%m-%d %H:%M:%S %Z")
+    return format_local_now()
 
 
 def get_tool_declarations(include_consult: bool = True) -> list[types.FunctionDeclaration]:
