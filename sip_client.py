@@ -61,6 +61,7 @@ class AudioMediaPort(pj.AudioMediaPort):
         # Buffer for outgoing audio
         self._playback_buffer = bytearray()
         self._buffer_lock = threading.Lock()
+        self._logged_rx_info = False
         
         logger.debug(
             f"AudioMediaPort initialized: {sample_rate}Hz, "
@@ -73,16 +74,25 @@ class AudioMediaPort(pj.AudioMediaPort):
         This is the incoming audio that we need to send to Gemini.
         """
         try:
-            # Get raw audio data from frame
-            audio_data = bytes(frame.buf)
-            
+            if frame.type != pj.PJMEDIA_FRAME_TYPE_AUDIO or frame.size <= 0:
+                return
+
+            # Slice strictly to frame.size to avoid trailing buffer garbage
+            audio_data = bytes(frame.buf)[:frame.size]
+
+            if not self._logged_rx_info and audio_data:
+                self._logged_rx_info = True
+                logger.info(
+                    f"First SIP RX audio frame: {len(audio_data)} bytes "
+                    f"(expected {self.bytes_per_frame}B @ {self.sample_rate}Hz)"
+                )
+
             if audio_data:
-                # Schedule async enqueue in the event loop
                 asyncio.run_coroutine_threadsafe(
                     self.audio_bridge.enqueue_from_sip(audio_data),
-                    self.loop
+                    self.loop,
                 )
-                
+
         except Exception as e:
             logger.error(f"Error in onFrameReceived: {e}")
     
@@ -212,7 +222,7 @@ class SipCall(pj.Call):
                                 audio_bridge=self.audio_bridge,
                                 loop=self.account.loop,
                                 frame_time_ms=20,
-                                sample_rate=8000,
+                                sample_rate=self.audio_bridge.sip_sample_rate,
                             )
                         
                         port_name = f"gemini_bridge_{id(self)}"
@@ -385,6 +395,9 @@ class SipClient:
         ep_cfg.logConfig.level = 4  # Info level
         ep_cfg.logConfig.consoleLevel = 4
         ep_cfg.uaConfig.maxCalls = 4
+        ep_cfg.medConfig.clockRate = 16000  # Wideband 16kHz conference bridge (matches Gemini Live)
+        ep_cfg.medConfig.quality = 8        # High-quality resampling when falling back to 8kHz PSTN
+        ep_cfg.medConfig.noVad = True       # Let Gemini Live handle VAD cleanly without PJSIP clipping starts of words
         
         # Configure STUN servers for NAT traversal
         ep_cfg.uaConfig.stunServer.append("stun.l.google.com:19302")
@@ -414,6 +427,10 @@ class SipClient:
         # Start the library
         self._endpoint.libStart()
         logger.info("PJSUA2 library started")
+
+        # Prioritize HD wideband codecs (Opus / G.722) for much better speech recognition on 3CX,
+        # while keeping G.711 (PCMU/PCMA) as fallback for PSTN calls
+        self._configure_codec_priorities()
         
         # Set null audio device (no physical sound card needed)
         # This is essential for running in Docker without audio devices
@@ -451,6 +468,28 @@ class SipClient:
         self._worker_thread.start()
         
         logger.info("SIP client started")
+
+    def _configure_codec_priorities(self) -> None:
+        """Prioritize wideband codecs (Opus, G.722) over narrowband G.711."""
+        if not self._endpoint:
+            return
+        priorities = {
+            "opus/48000/2": 255,
+            "G722/16000/1": 250,
+            "PCMU/8000/1": 200,
+            "PCMA/8000/1": 199,
+        }
+        try:
+            for codec in self._endpoint.codecEnum2():
+                cid = codec.codecId
+                if cid in priorities:
+                    self._endpoint.codecSetPriority(cid, priorities[cid])
+                    logger.info(f"Codec priority set: {cid} -> {priorities[cid]}")
+                elif cid.startswith(("speex/", "iLBC/", "GSM/")):
+                    # Disable low-bitrate legacy codecs that degrade STT
+                    self._endpoint.codecSetPriority(cid, 0)
+        except Exception as e:
+            logger.warning(f"Could not configure codec priorities: {e}")
     
     def stop(self) -> None:
         """Stop the SIP client and clean up resources."""

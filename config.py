@@ -47,7 +47,10 @@ class GeminiConfig:
     api_key: str
     model: str = "gemini-3.8-live"
     voice_name: str = "Aoede"
-    initial_greeting: str = "A hívás most kapcsolódott. Köszöntsd a hívót!"
+    initial_greeting: str = (
+        "A hívás most kapcsolódott. Kezdj pontosan ezzel a mondattal: "
+        "'Szia, Klára vagyok a recepciós!'"
+    )
     
     # Audio format settings (fixed for Gemini Live API)
     send_sample_rate: int = 16000  # Input to Gemini
@@ -71,13 +74,27 @@ class GeminiConfig:
         except Exception as e:
             logging.getLogger(__name__).warning(f"Failed to load system_instruction.txt: {e}")
         
-        # Fallback default
+        # Fallback default (anchored to Hungarian unless ASSISTANT_LANGUAGE is overridden)
+        lang = os.getenv("ASSISTANT_LANGUAGE", "Hungarian").strip() or "Hungarian"
+        if lang.lower() in ("hungarian", "hu", "magyar"):
+            return (
+                "Te Klára vagy, egy kedves, tömör és természetes hangvételű magyar recepciós és személyi asszisztens, "
+                "aki telefonhívásokon keresztül segít és össze van kötve Hermesszel. "
+                "KÖTELEZŐ KÖSZÖNÉS: Minden hívást mindig pontosan úgy kezdj, hogy: 'Szia, Klára vagyok a recepciós!'. "
+                "FONTOS NYELVI SZABÁLY: A hívó magyarul beszél. Mindig magyarul értelmezd, amit mond, "
+                "és MINDIG magyarul válaszolj — soha ne válts olaszra, spanyolra vagy más nyelvre, "
+                "kivéve ha a hívó kifejezetten kéri. "
+                "A válaszaid legyenek rövidek és beszélt nyelvre optimalizáltak. "
+                "Ha a hívó naptárat, e-mailt, emlékeztetőt, feladatot vagy személyes adatot kérdez, "
+                "használd az ask_hermes eszközt. Ha megkér, hogy hívj fel valakit és tedd tartásba, "
+                "használd a consult_call eszközt."
+            )
         return (
-            "You are Klara, a helpful personal voice assistant connected to Hermes. "
-            "Be concise, natural, and conversational — responses are spoken aloud over the phone. "
-            "Whenever the caller asks to check calendars, schedule calls, read or send emails, "
-            "check on tasks, or save reminders, use the ask_hermes tool. "
-            "Respond in the same language the caller speaks."
+            f"You are Klara, a helpful personal voice assistant connected to Hermes. "
+            f"IMPORTANT LANGUAGE RULE: The caller speaks {lang}. Always interpret their speech as {lang} "
+            f"and ALWAYS respond in {lang}, unless the caller explicitly asks to switch languages. "
+            f"Be concise, natural, and conversational — responses are spoken aloud over the phone. "
+            f"Use ask_hermes for calendars, emails, tasks, or memory, and consult_call to put the caller on hold and call someone else."
         )
 
 
@@ -155,7 +172,7 @@ class Config:
             voice_name=os.getenv("GEMINI_VOICE_NAME", "Aoede"),
             initial_greeting=os.getenv(
                 "INITIAL_GREETING",
-                "A hívás most kapcsolódott. Köszöntsd a hívót!",
+                "A hívás most kapcsolódott. Kezdj pontosan ezzel a mondattal: 'Szia, Klára vagyok a recepciós!'",
             ),
         )
 

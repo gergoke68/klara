@@ -80,6 +80,15 @@ class GeminiVoiceClient:
                     )
                 )
             ),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=False,
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=300,
+                    silence_duration_ms=700,
+                )
+            ),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
@@ -137,25 +146,41 @@ class GeminiVoiceClient:
         logger.info("Gemini session stop requested")
 
     async def _send_audio_loop(self) -> None:
-        """Continuously send audio from the bridge to Gemini."""
+        """Continuously batch (~60ms) and send audio from the bridge to Gemini."""
         logger.debug("Starting audio send loop")
+        # 16kHz * 2 bytes/sample * 0.06s = 1920 bytes (~3 x 20ms SIP frames)
+        target_chunk_bytes = int(self.config.send_sample_rate * 2 * 0.06)
+        buf = bytearray()
 
         while self._running and self._session:
             try:
                 audio_data = await asyncio.wait_for(
                     self.audio_bridge.get_for_gemini(),
-                    timeout=0.1,
+                    timeout=0.05,
                 )
+                if audio_data:
+                    buf.extend(audio_data)
 
-                if audio_data and self._session:
+                if len(buf) >= target_chunk_bytes and self._session:
+                    chunk = bytes(buf)
+                    buf.clear()
                     await self._session.send_realtime_input(
                         audio=types.Blob(
-                            data=audio_data,
+                            data=chunk,
                             mime_type=f"audio/pcm;rate={self.config.send_sample_rate}",
                         )
                     )
 
             except asyncio.TimeoutError:
+                if buf and self._session:
+                    chunk = bytes(buf)
+                    buf.clear()
+                    await self._session.send_realtime_input(
+                        audio=types.Blob(
+                            data=chunk,
+                            mime_type=f"audio/pcm;rate={self.config.send_sample_rate}",
+                        )
+                    )
                 continue
             except asyncio.CancelledError:
                 break

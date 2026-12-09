@@ -87,7 +87,7 @@ class VoiceAssistantGateway:
 
     def _new_audio_bridge(self) -> AudioBridge:
         return AudioBridge(
-            sip_sample_rate=8000,
+            sip_sample_rate=16000,  # Matches 16kHz wideband conference bridge & Gemini Live input (no resampling loss)
             gemini_input_rate=self.config.gemini.send_sample_rate,
             gemini_output_rate=self.config.gemini.receive_sample_rate,
         )
@@ -177,8 +177,8 @@ class VoiceAssistantGateway:
                 peer = self._pending_call_target or "unknown"
             if direction == "inbound" and remote_uri:
                 caller_note = (
-                    f"Incoming call from: {remote_uri}. "
-                    "If a display name is shown, greet them naturally by name."
+                    f"Bejövő hívás innen: {remote_uri}. "
+                    "Mindig a 'Szia, Klára vagyok a recepciós!' mondattal kezdj, és nyugodtan szólítsd a hívót név szerint."
                 )
                 call_context = f"{caller_note}\n{call_context}" if call_context else caller_note
             self._pending_call_context = None

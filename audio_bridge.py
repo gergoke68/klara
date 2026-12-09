@@ -82,6 +82,24 @@ class AudioBridge:
         
         logger.debug("AudioBridge state reset")
     
+    def _normalize_caller_audio(self, pcm_data: bytes) -> bytes:
+        """Gently boost quiet telephony speech without amplifying background hiss or clipping."""
+        if len(pcm_data) < 2:
+            return pcm_data
+        try:
+            rms = audioop.rms(pcm_data, self.sample_width)
+            # Only boost real speech (above noise floor 120) that is quiet (< 2200)
+            if 120 < rms < 2200:
+                peak = audioop.max(pcm_data, self.sample_width) or 1
+                target_gain = min(2600.0 / rms, 3.0)
+                max_safe_gain = 28000.0 / peak
+                gain = min(target_gain, max_safe_gain)
+                if gain > 1.1:
+                    return audioop.mul(pcm_data, self.sample_width, gain)
+        except Exception as e:
+            logger.debug(f"Audio normalize skipped: {e}")
+        return pcm_data
+
     def sip_to_gemini(self, audio_data: bytes) -> bytes:
         """
         Convert audio from SIP format to Gemini input format.
@@ -94,6 +112,8 @@ class AudioBridge:
         """
         if not audio_data:
             return b""
+
+        audio_data = self._normalize_caller_audio(audio_data)
         
         # If rates match, no conversion needed
         if self.sip_sample_rate == self.gemini_input_rate:
