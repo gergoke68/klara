@@ -149,6 +149,11 @@ class AudioMediaPort(pj.AudioMediaPort):
         with self._buffer_lock:
             self._playback_buffer.clear()
 
+    def buffered_bytes(self) -> int:
+        """Return number of audio bytes still waiting to be played to SIP."""
+        with self._buffer_lock:
+            return len(self._playback_buffer)
+
 
 class SipCall(pj.Call):
     """

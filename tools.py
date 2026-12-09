@@ -170,9 +170,9 @@ def get_tool_declarations(include_consult: bool = True) -> list[types.FunctionDe
         types.FunctionDeclaration(
             name="end_call",
             description=(
-                "Hang up the current phone call. ONLY call this when the conversation is clearly over "
-                "(e.g., the user/caller says goodbye, or you have completed the call's goal and finished saying goodbye). "
-                "Do not call this mid-conversation."
+                "Hang up the current phone call. STRICT RULE: On a normal call with the user, ONLY call this "
+                "when the user explicitly says goodbye or asks you to hang up. On an outbound call with a specific goal, "
+                "ONLY call this after you have completed the goal AND finished saying goodbye. Never call this mid-conversation."
             ),
             behavior="NON_BLOCKING",
             parameters={

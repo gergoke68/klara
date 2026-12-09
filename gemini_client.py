@@ -105,7 +105,10 @@ class GeminiVoiceClient:
 
                 prompt = self.initial_prompt or self.config.initial_greeting
                 if prompt:
-                    await session.send_realtime_input(text=prompt)
+                    await session.send_client_content(
+                        turns=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+                        turn_complete=True,
+                    )
                     logger.info("Sent initial greeting prompt")
 
                 async with asyncio.TaskGroup() as tg:
@@ -185,6 +188,7 @@ class GeminiVoiceClient:
             # Handle barge-in / interruption by clearing queued playback audio
             if getattr(content, "interrupted", False):
                 logger.info("Caller interrupted Gemini — clearing playback queue")
+                self.audio_bridge.clear_gemini_to_sip()
                 if self.on_interrupted:
                     self.on_interrupted()
 
@@ -239,15 +243,17 @@ class GeminiVoiceClient:
             response_payload = {"error": str(e)}
 
         if self._session and self._running:
-            await self._session.send_tool_response(
-                function_responses=[
-                    types.FunctionResponse(
-                        id=call_id,
-                        name=name,
-                        response=response_payload,
-                    )
-                ]
+            fn_resp = types.FunctionResponse(
+                id=call_id,
+                name=name,
+                response=response_payload,
+                scheduling=(
+                    types.FunctionResponseScheduling.SILENT
+                    if name == "end_call"
+                    else types.FunctionResponseScheduling.WHEN_IDLE
+                ),
             )
+            await self._session.send_tool_response(function_responses=[fn_resp])
             logger.info(f"Tool {name} result sent to Gemini")
 
 

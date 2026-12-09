@@ -96,16 +96,43 @@ class VoiceAssistantGateway:
         if self.sip_client:
             self.sip_client.hangup_current_call()
 
-    def _schedule_hangup(self, call: SipCall, reason: str) -> None:
-        logger.info(f"Scheduling hangup for call {id(call)} ({reason}) in 2.5s")
+    async def _wait_for_audio_drain(
+        self,
+        call: SipCall,
+        bridge: AudioBridge,
+        min_wait: float = 1.2,
+        quiet_for: float = 0.8,
+        max_wait: float = 15.0,
+    ) -> None:
+        """Wait until Klara finishes speaking all queued audio before hanging up or holding."""
+        start = time.time()
+        quiet_since: Optional[float] = None
+        while time.time() - start < max_wait:
+            if id(call) not in self._sessions:
+                return
+            pending_sip = call.audio_port.buffered_bytes() if call.audio_port else 0
+            pending_q = bridge.gemini_to_sip_queue.qsize()
+            elapsed = time.time() - start
+            if pending_sip == 0 and pending_q == 0 and elapsed >= min_wait:
+                if quiet_since is None:
+                    quiet_since = time.time()
+                elif time.time() - quiet_since >= quiet_for:
+                    return
+            else:
+                quiet_since = None
+            await asyncio.sleep(0.1)
 
-        def _do_hangup() -> None:
-            if self.sip_client:
+    def _schedule_hangup(self, call: SipCall, reason: str) -> None:
+        logger.info(f"Scheduling hangup for call {id(call)} ({reason}) after audio finishes")
+
+        async def _drain_and_hangup() -> None:
+            session = self._sessions.get(id(call))
+            if session:
+                await self._wait_for_audio_drain(call, session.audio_bridge)
+            if self.sip_client and id(call) in self._sessions:
                 self.sip_client.hangup_call(call)
 
-        timer = threading.Timer(2.5, _do_hangup)
-        timer.daemon = True
-        timer.start()
+        asyncio.run_coroutine_threadsafe(_drain_and_hangup(), self.loop)
 
     def _create_sip_client(self) -> SipClient:
         return SipClient(
@@ -299,8 +326,12 @@ class VoiceAssistantGateway:
             else:
                 return f"Please provide an extension or phone number for {target}."
 
-        # Give Gemini ~2s to finish saying "Putting you on hold..." before 3CX switches to hold music
-        await asyncio.sleep(2.0)
+        # Wait for Klara to finish saying "Putting you on hold..." before 3CX switches to hold music
+        primary_session = self._sessions.get(id(primary_call))
+        if primary_session:
+            await self._wait_for_audio_drain(
+                primary_call, primary_session.audio_bridge, min_wait=1.0, quiet_for=0.5, max_wait=8.0
+            )
 
         if id(primary_call) not in self._sessions:
             return "Primary call already ended."

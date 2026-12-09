@@ -182,6 +182,14 @@ class AudioBridge:
         """Get the next audio chunk to send to SIP."""
         return await self.gemini_to_sip_queue.get()
     
+    def clear_gemini_to_sip(self) -> None:
+        """Drop any queued Gemini -> SIP audio chunks (e.g., on barge-in)."""
+        while not self.gemini_to_sip_queue.empty():
+            try:
+                self.gemini_to_sip_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     def get_for_sip_nowait(self) -> Optional[bytes]:
         """Get the next audio chunk for SIP without blocking (returns None if empty)."""
         try:
