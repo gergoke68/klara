@@ -11,6 +11,7 @@ import asyncio
 import logging
 import signal
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -20,7 +21,7 @@ from audio_bridge import AudioBridge
 from config import Config, get_config
 from gemini_client import GeminiVoiceClient
 from sip_client import SipCall, SipClient
-from tools import configure_hermes
+from tools import configure_hangup_callback, configure_hermes, report_call_summary
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class VoiceAssistantGateway:
         asyncio.set_event_loop(self.loop)
 
         configure_hermes(config.hermes)
+        configure_hangup_callback(self._hangup_active_call)
 
         self.audio_bridge = AudioBridge(
             sip_sample_rate=8000,  # G.711 default
@@ -52,10 +54,18 @@ class VoiceAssistantGateway:
         self._control_runner: Optional[web.AppRunner] = None
         self._pending_call_context: Optional[str] = None
         self._pending_initial_prompt: Optional[str] = None
+        self._pending_call_target: Optional[str] = None
+        self._active_call_direction: str = "inbound"
+        self._active_call_peer: str = ""
+        self._active_call_goal: Optional[str] = None
         self._running = False
         self._shutdown_requested = False
 
         logger.info("VoiceAssistantGateway initialized")
+
+    def _hangup_active_call(self) -> None:
+        if self.sip_client:
+            self.sip_client.hangup_current_call()
 
     def _create_sip_client(self) -> SipClient:
         return SipClient(
@@ -75,8 +85,15 @@ class VoiceAssistantGateway:
 
         call_context = self._pending_call_context
         initial_prompt = self._pending_initial_prompt
+        self._active_call_direction = "outbound" if self._pending_call_target else "inbound"
+        self._active_call_goal = call_context
+        try:
+            self._active_call_peer = self._pending_call_target or call.getInfo().remoteUri
+        except Exception:
+            self._active_call_peer = self._pending_call_target or "unknown"
         self._pending_call_context = None
         self._pending_initial_prompt = None
+        self._pending_call_target = None
 
         def handle_interrupted() -> None:
             if call.audio_port:
@@ -106,8 +123,11 @@ class VoiceAssistantGateway:
         logger.info("Call ended - stopping Gemini session")
         self._pending_call_context = None
         self._pending_initial_prompt = None
+        self._pending_call_target = None
 
+        transcript: list[str] = []
         if self.gemini_client:
+            transcript = list(self.gemini_client.transcript)
             asyncio.run_coroutine_threadsafe(
                 self.gemini_client.stop_session(),
                 self.loop,
@@ -122,6 +142,19 @@ class VoiceAssistantGateway:
             self._playback_task.cancel()
             self._playback_task = None
 
+        if transcript and self.config.hermes.enabled:
+            direction = self._active_call_direction
+            peer = self._active_call_peer
+            goal = self._active_call_goal
+            threading.Thread(
+                target=report_call_summary,
+                args=(direction, peer, goal, transcript),
+                daemon=True,
+            ).start()
+
+        self._active_call_direction = "inbound"
+        self._active_call_peer = ""
+        self._active_call_goal = None
         logger.info("Gemini session stopped")
 
     async def _playback_loop(self, call: SipCall) -> None:
@@ -192,6 +225,7 @@ class VoiceAssistantGateway:
         if not self.sip_client or not self.sip_client.is_registered:
             return web.json_response({"error": "SIP client is not registered"}, status=503)
 
+        self._pending_call_target = target
         self._pending_call_context = goal or None
         self._pending_initial_prompt = greeting or (
             f"The outbound call just connected. Introduce yourself politely as the user's assistant and accomplish this goal: {goal}"
@@ -202,6 +236,7 @@ class VoiceAssistantGateway:
         try:
             self.sip_client.make_call(target)
         except Exception as e:
+            self._pending_call_target = None
             self._pending_call_context = None
             self._pending_initial_prompt = None
             return web.json_response({"error": str(e)}, status=409)

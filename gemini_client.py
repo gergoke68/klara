@@ -40,6 +40,7 @@ class GeminiVoiceClient:
         self._session = None
         self._running = False
         self._tool_tasks: set[asyncio.Task] = set()
+        self.transcript: list[str] = []
 
         logger.info(f"GeminiVoiceClient initialized with model: {config.model}")
 
@@ -191,9 +192,15 @@ class GeminiVoiceClient:
                         logger.debug(f"Gemini text: {part.text}")
 
             if getattr(content, "input_transcription", None) and content.input_transcription.text:
-                logger.info(f"Caller: {content.input_transcription.text}")
+                text = content.input_transcription.text.strip()
+                if text:
+                    logger.info(f"Caller: {text}")
+                    self.transcript.append(f"Caller: {text}")
             if getattr(content, "output_transcription", None) and content.output_transcription.text:
-                logger.info(f"Klara: {content.output_transcription.text}")
+                text = content.output_transcription.text.strip()
+                if text:
+                    logger.info(f"Klara: {text}")
+                    self.transcript.append(f"Klara: {text}")
 
         if response.tool_call:
             for function_call in response.tool_call.function_calls:

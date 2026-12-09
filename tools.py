@@ -6,6 +6,7 @@ Delegates real assistant actions (calendar, email, memory, tasks) to Hermes Agen
 import datetime
 import json
 import logging
+import threading
 from typing import Any, Callable, Optional
 
 import httpx
@@ -16,6 +17,7 @@ from config import HermesConfig
 logger = logging.getLogger(__name__)
 
 _hermes_config: Optional[HermesConfig] = None
+_hangup_callback: Optional[Callable[[], None]] = None
 
 
 def configure_hermes(config: HermesConfig) -> None:
@@ -26,6 +28,31 @@ def configure_hermes(config: HermesConfig) -> None:
         logger.info(f"Hermes tool bridge enabled -> {config.api_url}")
     else:
         logger.warning("HERMES_API_URL is not set; ask_hermes tool will be unavailable")
+
+
+def configure_hangup_callback(callback: Callable[[], None]) -> None:
+    """Register the SIP hangup callback invoked by end_call."""
+    global _hangup_callback
+    _hangup_callback = callback
+
+
+def end_call(reason: str = "Conversation finished") -> str:
+    """Hang up the current phone call after a brief delay so farewell audio finishes."""
+    logger.info(f"Tool called: end_call(reason={reason!r})")
+    if not _hangup_callback:
+        return "Hangup callback is not configured."
+
+    def _delayed_hangup() -> None:
+        try:
+            if _hangup_callback:
+                _hangup_callback()
+        except Exception as e:
+            logger.error(f"Delayed hangup error: {e}")
+
+    timer = threading.Timer(2.5, _delayed_hangup)
+    timer.daemon = True
+    timer.start()
+    return "Call will disconnect shortly."
 
 
 def ask_hermes(task: str) -> str:
@@ -140,6 +167,25 @@ def get_tool_declarations() -> list[types.FunctionDeclaration]:
                 "required": [],
             },
         ),
+        types.FunctionDeclaration(
+            name="end_call",
+            description=(
+                "Hang up the current phone call. ONLY call this when the conversation is clearly over "
+                "(e.g., the user/caller says goodbye, or you have completed the call's goal and finished saying goodbye). "
+                "Do not call this mid-conversation."
+            ),
+            behavior="NON_BLOCKING",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "reason": {
+                        "type": "STRING",
+                        "description": "Brief reason the call is ending (e.g., 'Caller said goodbye' or 'Goal completed').",
+                    }
+                },
+                "required": ["reason"],
+            },
+        ),
     ]
 
 
@@ -147,7 +193,30 @@ TOOL_FUNCTIONS: dict[str, Callable[..., str]] = {
     "ask_hermes": ask_hermes,
     "set_reminder": set_reminder,
     "get_current_time": get_current_time,
+    "end_call": end_call,
 }
+
+
+def report_call_summary(direction: str, peer: str, goal: Optional[str], transcript: list[str]) -> None:
+    """Send the completed call transcript to Hermes so it can remember and summarize it."""
+    if not _hermes_config or not _hermes_config.enabled or not transcript:
+        return
+
+    lines = [
+        f"Phone call ended ({direction}, peer: {peer or 'unknown'}).",
+    ]
+    if goal:
+        lines.append(f"Original goal: {goal}")
+    lines.append("Transcript:")
+    lines.extend(transcript)
+    lines.append(
+        "\nPlease note the key outcome in memory and, if this was an important call or had a goal, "
+        "briefly notify the user with the result."
+    )
+    summary_prompt = "\n".join(lines)
+    logger.info("Sending post-call transcript summary to Hermes...")
+    resp = ask_hermes(summary_prompt)
+    logger.info(f"Hermes post-call ack: {resp[:200]}")
 
 
 def execute_tool(name: str, args: dict[str, Any]) -> str:
