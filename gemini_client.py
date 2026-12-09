@@ -44,8 +44,11 @@ class GeminiVoiceClient:
         logger.info(f"GeminiVoiceClient initialized with model: {config.model}")
 
     def _create_client(self) -> genai.Client:
-        """Create and return a Gemini client configured for Live API."""
-        return genai.Client(api_key=self.config.api_key)
+        """Create and return a Gemini client configured for Live API (v1beta)."""
+        return genai.Client(
+            api_key=self.config.api_key,
+            http_options={"api_version": "v1beta"},
+        )
 
     def _create_live_config(self) -> types.LiveConnectConfig:
         """Create the Live API configuration for Gemini 3.8 Live."""
