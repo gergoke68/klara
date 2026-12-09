@@ -120,9 +120,9 @@ def get_current_time() -> str:
     return now.strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
-def get_tool_declarations() -> list[types.FunctionDeclaration]:
+def get_tool_declarations(include_consult: bool = True) -> list[types.FunctionDeclaration]:
     """Build Gemini 3.8 Live non-blocking function declarations."""
-    return [
+    decls = [
         types.FunctionDeclaration(
             name="ask_hermes",
             description=(
@@ -187,6 +187,35 @@ def get_tool_declarations() -> list[types.FunctionDeclaration]:
             },
         ),
     ]
+
+    if include_consult:
+        decls.append(
+            types.FunctionDeclaration(
+                name="consult_call",
+                description=(
+                    "Put the current caller on hold, call another person or extension via 3CX to ask them something "
+                    "or get an answer, hang up that second call when done, then resume this call and report back. "
+                    "Tell the user you are putting them on hold for a moment right as you call this tool."
+                ),
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "target": {
+                            "type": "STRING",
+                            "description": "The person's name, 3CX extension number, or phone number to call.",
+                        },
+                        "goal": {
+                            "type": "STRING",
+                            "description": "What to ask or tell the other person on the call.",
+                        },
+                    },
+                    "required": ["target", "goal"],
+                },
+            )
+        )
+
+    return decls
 
 
 TOOL_FUNCTIONS: dict[str, Callable[..., str]] = {

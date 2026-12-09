@@ -4,11 +4,13 @@ Voice Assistant Gateway - Main Entry Point (Klara + Hermes)
 
 Connects 3CX PBX to Google Gemini 3.8 Live for real-time voice AI interactions,
 delegating calendar/email/memory/task actions to Hermes Agent.
-Supports both auto-answered inbound calls and outbound calls via local HTTP API.
+Supports inbound auto-answer, outbound calls via local HTTP API, and live hold+consult calls.
 """
 
 import asyncio
+from dataclasses import dataclass, field
 import logging
+import re
 import signal
 import sys
 import threading
@@ -21,13 +23,30 @@ from audio_bridge import AudioBridge
 from config import Config, get_config
 from gemini_client import GeminiVoiceClient
 from sip_client import SipCall, SipClient
-from tools import configure_hangup_callback, configure_hermes, report_call_summary
+from tools import ask_hermes, configure_hangup_callback, configure_hermes, report_call_summary
 
 logger = logging.getLogger(__name__)
 
 # Retry configuration
 MAX_REGISTRATION_RETRIES = 0  # 0 = infinite retries
 RETRY_DELAY_SECONDS = 10
+
+
+@dataclass
+class CallSession:
+    """State for a single active SIP <-> Gemini Live call."""
+    call: SipCall
+    audio_bridge: AudioBridge
+    gemini_client: GeminiVoiceClient
+    gemini_task: asyncio.Future
+    playback_task: asyncio.Future
+    direction: str = "inbound"
+    peer: str = ""
+    goal: Optional[str] = None
+    is_consult: bool = False
+    skip_async_report: bool = False
+    started_at: float = field(default_factory=time.time)
+    done_event: Optional[asyncio.Event] = None
 
 
 class VoiceAssistantGateway:
@@ -41,31 +60,52 @@ class VoiceAssistantGateway:
         configure_hermes(config.hermes)
         configure_hangup_callback(self._hangup_active_call)
 
-        self.audio_bridge = AudioBridge(
-            sip_sample_rate=8000,  # G.711 default
-            gemini_input_rate=config.gemini.send_sample_rate,
-            gemini_output_rate=config.gemini.receive_sample_rate,
-        )
-
+        self.audio_bridge = self._new_audio_bridge()
         self.sip_client: Optional[SipClient] = None
-        self.gemini_client: Optional[GeminiVoiceClient] = None
-        self._gemini_task: Optional[asyncio.Future] = None
-        self._playback_task: Optional[asyncio.Future] = None
+        self._sessions: dict[int, CallSession] = {}
         self._control_runner: Optional[web.AppRunner] = None
+
+        # Pending outbound primary call metadata
         self._pending_call_context: Optional[str] = None
         self._pending_initial_prompt: Optional[str] = None
         self._pending_call_target: Optional[str] = None
-        self._active_call_direction: str = "inbound"
-        self._active_call_peer: str = ""
-        self._active_call_goal: Optional[str] = None
+        self._pending_done_event: Optional[asyncio.Event] = None
+        self._pending_skip_async_report: bool = False
+        self._last_call_result: Optional[dict] = None
+
+        # Pending consultation call metadata (while primary caller is on hold)
+        self._pending_consult_context: Optional[str] = None
+        self._pending_consult_prompt: Optional[str] = None
+        self._pending_consult_target: Optional[str] = None
+        self._pending_consult_done_event: Optional[asyncio.Event] = None
+        self._last_consult_result: Optional[dict] = None
+
         self._running = False
         self._shutdown_requested = False
 
         logger.info("VoiceAssistantGateway initialized")
 
+    def _new_audio_bridge(self) -> AudioBridge:
+        return AudioBridge(
+            sip_sample_rate=8000,
+            gemini_input_rate=self.config.gemini.send_sample_rate,
+            gemini_output_rate=self.config.gemini.receive_sample_rate,
+        )
+
     def _hangup_active_call(self) -> None:
         if self.sip_client:
             self.sip_client.hangup_current_call()
+
+    def _schedule_hangup(self, call: SipCall, reason: str) -> None:
+        logger.info(f"Scheduling hangup for call {id(call)} ({reason}) in 2.5s")
+
+        def _do_hangup() -> None:
+            if self.sip_client:
+                self.sip_client.hangup_call(call)
+
+        timer = threading.Timer(2.5, _do_hangup)
+        timer.daemon = True
+        timer.start()
 
     def _create_sip_client(self) -> SipClient:
         return SipClient(
@@ -75,104 +115,254 @@ class VoiceAssistantGateway:
         )
 
     def _on_call_started(self, call: SipCall) -> None:
-        """Callback when a SIP call is connected (inbound or outbound)."""
-        if self.gemini_client or self._gemini_task:
-            logger.info("Call started event received, but Gemini session already active - skipping")
+        """Callback when a SIP call's audio media becomes active (connect or unhold)."""
+        call_key = id(call)
+        if call_key in self._sessions:
+            logger.info(f"Media updated/resumed for existing call {call_key} - reusing Gemini session")
             return
 
-        logger.info("Call connected - starting Gemini Live session")
-        self.audio_bridge.reset_state()
+        logger.info(f"Call connected ({'consult' if call.is_consult else 'primary'}) - starting Gemini Live session")
+        bridge = call.audio_bridge
+        bridge.reset_state()
 
-        call_context = self._pending_call_context
-        initial_prompt = self._pending_initial_prompt
-        self._active_call_direction = "outbound" if self._pending_call_target else "inbound"
-        self._active_call_goal = call_context
-        try:
-            remote_uri = call.getInfo().remoteUri
-            self._active_call_peer = self._pending_call_target or remote_uri
-        except Exception:
-            remote_uri = ""
-            self._active_call_peer = self._pending_call_target or "unknown"
-        if self._active_call_direction == "inbound" and remote_uri:
-            caller_note = f"Incoming call from: {remote_uri}. If a display name is shown, greet them naturally by name."
-            call_context = f"{caller_note}\n{call_context}" if call_context else caller_note
-        self._pending_call_context = None
-        self._pending_initial_prompt = None
-        self._pending_call_target = None
+        if call.is_consult:
+            direction = "outbound-consult"
+            call_context = self._pending_consult_context
+            initial_prompt = self._pending_consult_prompt
+            peer = self._pending_consult_target or "unknown"
+            done_event = self._pending_consult_done_event
+            skip_async_report = True
+            self._pending_consult_context = None
+            self._pending_consult_prompt = None
+            self._pending_consult_target = None
+            self._pending_consult_done_event = None
+        else:
+            call_context = self._pending_call_context
+            initial_prompt = self._pending_initial_prompt
+            direction = "outbound" if self._pending_call_target else "inbound"
+            done_event = self._pending_done_event
+            skip_async_report = self._pending_skip_async_report
+            try:
+                remote_uri = call.getInfo().remoteUri
+                peer = self._pending_call_target or remote_uri
+            except Exception:
+                remote_uri = ""
+                peer = self._pending_call_target or "unknown"
+            if direction == "inbound" and remote_uri:
+                caller_note = (
+                    f"Incoming call from: {remote_uri}. "
+                    "If a display name is shown, greet them naturally by name."
+                )
+                call_context = f"{caller_note}\n{call_context}" if call_context else caller_note
+            self._pending_call_context = None
+            self._pending_initial_prompt = None
+            self._pending_call_target = None
+            self._pending_done_event = None
+            self._pending_skip_async_report = False
 
         def handle_interrupted() -> None:
             if call.audio_port:
                 call.audio_port.clear_playback_buffer()
 
-        self.gemini_client = GeminiVoiceClient(
+        def handle_hangup(reason: str) -> None:
+            self._schedule_hangup(call, reason)
+
+        async def handle_consult(target: str, goal: str) -> str:
+            return await self._run_consult_call(call, target, goal)
+
+        gemini_client = GeminiVoiceClient(
             config=self.config.gemini,
-            audio_bridge=self.audio_bridge,
+            audio_bridge=bridge,
             on_interrupted=handle_interrupted,
+            on_hangup=handle_hangup,
+            on_consult=None if call.is_consult else handle_consult,
+            allow_consult=not call.is_consult,
             call_context=call_context,
             initial_prompt=initial_prompt,
         )
 
-        self._gemini_task = asyncio.run_coroutine_threadsafe(
-            self.gemini_client.start_session(),
+        gemini_task = asyncio.run_coroutine_threadsafe(
+            gemini_client.start_session(),
             self.loop,
         )
-        self._playback_task = asyncio.run_coroutine_threadsafe(
-            self._playback_loop(call),
+        playback_task = asyncio.run_coroutine_threadsafe(
+            self._playback_loop(call, bridge),
             self.loop,
         )
 
-        logger.info("Gemini Live session started for call")
+        self._sessions[call_key] = CallSession(
+            call=call,
+            audio_bridge=bridge,
+            gemini_client=gemini_client,
+            gemini_task=gemini_task,
+            playback_task=playback_task,
+            direction=direction,
+            peer=peer,
+            goal=call_context,
+            is_consult=call.is_consult,
+            skip_async_report=skip_async_report,
+            done_event=done_event,
+        )
+        logger.info(f"Gemini Live session started for {'consult' if call.is_consult else 'primary'} call")
 
     def _on_call_ended(self, call: SipCall) -> None:
-        """Callback when a SIP call ends."""
-        logger.info("Call ended - stopping Gemini session")
-        self._pending_call_context = None
-        self._pending_initial_prompt = None
-        self._pending_call_target = None
+        """Callback when a SIP call ends (whether answered or unanswered)."""
+        call_key = id(call)
+        session = self._sessions.pop(call_key, None)
 
-        transcript: list[str] = []
-        if self.gemini_client:
-            transcript = list(self.gemini_client.transcript)
-            asyncio.run_coroutine_threadsafe(
-                self.gemini_client.stop_session(),
-                self.loop,
-            )
-            self.gemini_client = None
+        if session:
+            logger.info(f"Call ended ({session.direction}) - stopping Gemini session")
+            transcript = list(session.gemini_client.transcript)
+            asyncio.run_coroutine_threadsafe(session.gemini_client.stop_session(), self.loop)
+            session.gemini_task.cancel()
+            session.playback_task.cancel()
 
-        if self._gemini_task:
-            self._gemini_task.cancel()
-            self._gemini_task = None
+            result = {
+                "status": "ended",
+                "direction": session.direction,
+                "target": session.peer,
+                "goal": session.goal,
+                "duration_sec": round(time.time() - session.started_at, 1),
+                "transcript": transcript,
+            }
 
-        if self._playback_task:
-            self._playback_task.cancel()
-            self._playback_task = None
+            if session.is_consult:
+                self._last_consult_result = result
+            else:
+                self._last_call_result = result
 
-        if transcript and self.config.hermes.enabled:
-            direction = self._active_call_direction
-            peer = self._active_call_peer
-            goal = self._active_call_goal
-            threading.Thread(
-                target=report_call_summary,
-                args=(direction, peer, goal, transcript),
-                daemon=True,
-            ).start()
+            if session.done_event:
+                self.loop.call_soon_threadsafe(session.done_event.set)
 
-        self._active_call_direction = "inbound"
-        self._active_call_peer = ""
-        self._active_call_goal = None
-        logger.info("Gemini session stopped")
+            if transcript and self.config.hermes.enabled and not session.skip_async_report:
+                threading.Thread(
+                    target=report_call_summary,
+                    args=(session.direction, session.peer, session.goal, transcript),
+                    daemon=True,
+                ).start()
+        else:
+            # Call disconnected before media ever became active (e.g., busy / no answer)
+            logger.info("Call disconnected before media connected")
+            if call.is_consult:
+                self._last_consult_result = {
+                    "status": "no_answer",
+                    "target": self._pending_consult_target or "unknown",
+                    "duration_sec": 0.0,
+                    "transcript": [],
+                }
+                if self._pending_consult_done_event:
+                    ev = self._pending_consult_done_event
+                    self._pending_consult_done_event = None
+                    self.loop.call_soon_threadsafe(ev.set)
+                self._pending_consult_context = None
+                self._pending_consult_prompt = None
+                self._pending_consult_target = None
+            else:
+                self._last_call_result = {
+                    "status": "no_answer",
+                    "target": self._pending_call_target or "unknown",
+                    "duration_sec": 0.0,
+                    "transcript": [],
+                }
+                if self._pending_done_event:
+                    ev = self._pending_done_event
+                    self._pending_done_event = None
+                    self.loop.call_soon_threadsafe(ev.set)
+                self._pending_call_context = None
+                self._pending_initial_prompt = None
+                self._pending_call_target = None
+                self._pending_skip_async_report = False
 
-    async def _playback_loop(self, call: SipCall) -> None:
-        """Background task to feed audio from Gemini to the SIP call."""
-        logger.debug("Starting playback loop")
+        logger.info("Call cleanup complete")
 
-        while call._connected and call.audio_port:
+    async def _run_consult_call(self, primary_call: SipCall, target: str, goal: str) -> str:
+        """Put primary_call on hold, dial target with goal, wait for completion, then resume primary_call."""
+        if not self.sip_client or not self.sip_client.is_registered:
+            return "SIP client is not registered, cannot place the second call."
+
+        # Resolve name -> extension/number via Hermes if target doesn't contain digits
+        dial_target = target.strip()
+        if not re.search(r"\d{2,}", dial_target):
+            if self.config.hermes.enabled:
+                logger.info(f"Resolving contact name '{dial_target}' via Hermes...")
+                lookup = await asyncio.to_thread(
+                    ask_hermes,
+                    f"What is the 3CX extension or phone number for '{dial_target}'? "
+                    "Reply with ONLY the digits/number (for example 37210 or +36...), or UNKNOWN if not found.",
+                )
+                match = re.search(r"\+?\d{2,}", lookup)
+                if match:
+                    dial_target = match.group(0)
+                    logger.info(f"Resolved '{target}' -> {dial_target}")
+                else:
+                    return f"I couldn't find a 3CX extension or phone number for {target}."
+            else:
+                return f"Please provide an extension or phone number for {target}."
+
+        # Give Gemini ~2s to finish saying "Putting you on hold..." before 3CX switches to hold music
+        await asyncio.sleep(2.0)
+
+        if id(primary_call) not in self._sessions:
+            return "Primary call already ended."
+
+        logger.info(f"Putting primary call on hold to consult {dial_target} ({target})")
+        self.sip_client.hold_call(primary_call)
+
+        consult_bridge = self._new_audio_bridge()
+        consult_done = asyncio.Event()
+        self._last_consult_result = None
+        self._pending_consult_target = dial_target
+        self._pending_consult_context = (
+            f"You are calling {target} ({dial_target}) on behalf of the user while they wait on hold. "
+            f"Goal: {goal}. Keep it concise, get their answer, thank them, and call end_call immediately when done."
+        )
+        self._pending_consult_prompt = (
+            f"The call just connected. Politely introduce yourself as the user's assistant and ask: {goal}"
+        )
+        self._pending_consult_done_event = consult_done
+
+        try:
+            self.sip_client.make_call(dial_target, audio_bridge=consult_bridge, is_consult=True)
+            await asyncio.wait_for(consult_done.wait(), timeout=180)
+            result = self._last_consult_result or {"status": "ended", "transcript": []}
+        except asyncio.TimeoutError:
+            logger.warning("Consult call timed out after 180s")
+            # Hang up any active consult call
+            for sess in list(self._sessions.values()):
+                if sess.is_consult:
+                    self.sip_client.hangup_call(sess.call)
+            result = {"status": "timeout", "transcript": []}
+        except Exception as e:
+            logger.error(f"Consult call failed: {e}")
+            result = {"status": "error", "error": str(e), "transcript": []}
+        finally:
+            if id(primary_call) in self._sessions:
+                logger.info("Resuming primary call from hold")
+                self.sip_client.unhold_call(primary_call)
+                await asyncio.sleep(0.6)
+
+        transcript = result.get("transcript") or []
+        if result.get("status") == "no_answer":
+            return f"{target} ({dial_target}) did not answer the call."
+        if result.get("status") == "error":
+            return f"Failed to reach {target}: {result.get('error')}"
+        if not transcript:
+            return f"The call to {target} ended without any conversation."
+
+        joined = "\n".join(transcript)
+        return f"I finished calling {target}. Here is what was said:\n{joined}\nNow summarize their response for the user."
+
+    async def _playback_loop(self, call: SipCall, bridge: AudioBridge) -> None:
+        """Background task to feed audio from Gemini to a specific SIP call."""
+        logger.debug(f"Starting playback loop for call {id(call)}")
+
+        while call._connected or id(call) in self._sessions:
             try:
                 audio_data = await asyncio.wait_for(
-                    self.audio_bridge.get_for_sip(),
+                    bridge.get_for_sip(),
                     timeout=0.1,
                 )
-                if audio_data and call.audio_port:
+                if audio_data and call.audio_port and call._connected:
                     call.audio_port.add_playback_audio(audio_data)
             except asyncio.TimeoutError:
                 continue
@@ -182,7 +372,7 @@ class VoiceAssistantGateway:
                 logger.error(f"Playback loop error: {e}")
                 await asyncio.sleep(0.1)
 
-        logger.debug("Playback loop ended")
+        logger.debug(f"Playback loop ended for call {id(call)}")
 
     def _check_control_auth(self, request: web.Request) -> Optional[web.Response]:
         """Verify Bearer auth on control endpoints."""
@@ -201,12 +391,11 @@ class VoiceAssistantGateway:
         return None
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        in_call = bool(self.gemini_client is not None)
         return web.json_response(
             {
                 "status": "ok",
                 "sip_registered": bool(self.sip_client and self.sip_client.is_registered),
-                "in_call": in_call,
+                "active_calls": len(self._sessions),
                 "hermes_connected": self.config.hermes.enabled,
             }
         )
@@ -224,11 +413,18 @@ class VoiceAssistantGateway:
         target = str(body.get("target", "")).strip()
         goal = str(body.get("goal", "")).strip()
         greeting = str(body.get("initial_prompt", "")).strip()
+        wait = bool(body.get("wait", True))
+        timeout = float(body.get("timeout", 300))
 
         if not target:
             return web.json_response({"error": "'target' phone number or extension is required"}, status=400)
         if not self.sip_client or not self.sip_client.is_registered:
             return web.json_response({"error": "SIP client is not registered"}, status=503)
+
+        done_event: Optional[asyncio.Event] = None
+        if wait:
+            done_event = asyncio.Event()
+            self._last_call_result = None
 
         self._pending_call_target = target
         self._pending_call_context = goal or None
@@ -237,16 +433,30 @@ class VoiceAssistantGateway:
             if goal
             else None
         )
+        self._pending_done_event = done_event
+        self._pending_skip_async_report = wait
 
         try:
-            self.sip_client.make_call(target)
+            self.sip_client.make_call(target, audio_bridge=self._new_audio_bridge(), is_consult=False)
         except Exception as e:
             self._pending_call_target = None
             self._pending_call_context = None
             self._pending_initial_prompt = None
+            self._pending_done_event = None
+            self._pending_skip_async_report = False
             return web.json_response({"error": str(e)}, status=409)
 
-        return web.json_response({"status": "dialing", "target": target})
+        if not wait or not done_event:
+            return web.json_response({"status": "dialing", "target": target})
+
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=timeout)
+            return web.json_response(
+                self._last_call_result or {"status": "ended", "target": target, "transcript": []}
+            )
+        except asyncio.TimeoutError:
+            self._pending_done_event = None
+            return web.json_response({"status": "timeout", "target": target, "transcript": []}, status=504)
 
     async def _handle_hangup(self, request: web.Request) -> web.Response:
         auth_err = self._check_control_auth(request)

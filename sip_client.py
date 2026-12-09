@@ -153,17 +153,21 @@ class AudioMediaPort(pj.AudioMediaPort):
 class SipCall(pj.Call):
     """
     Represents an active SIP call.
-    Handles call lifecycle and audio media management.
+    Handles call lifecycle and per-call audio media management.
     """
     
     def __init__(
         self,
         account: "SipAccount",
         call_id: int = pj.PJSUA_INVALID_ID,
+        audio_bridge: Optional[AudioBridge] = None,
+        is_consult: bool = False,
     ):
         super().__init__(account, call_id)
         self.account = account
+        self.audio_bridge = audio_bridge or account.audio_bridge
         self.audio_port: Optional[AudioMediaPort] = None
+        self.is_consult = is_consult
         self._connected = False
         
     def onCallState(self, prm: pj.OnCallStateParam) -> None:
@@ -172,11 +176,14 @@ class SipCall(pj.Call):
         state = ci.state
         state_text = ci.stateText
         
-        logger.info(f"Call state: {state_text} ({state})")
+        logger.info(f"Call state [{'consult' if self.is_consult else 'primary'}]: {state_text} ({state})")
         
         if state == pj.PJSIP_INV_STATE_DISCONNECTED:
             self._connected = False
             self._cleanup_media()
+            self.account.calls.pop(id(self), None)
+            if self.account.current_call is self:
+                self.account.current_call = next(iter(self.account.calls.values()), None)
             logger.info("Call disconnected")
             
             # Notify account of call end
@@ -191,18 +198,20 @@ class SipCall(pj.Call):
             if mi.type == pj.PJMEDIA_TYPE_AUDIO and \
                mi.status == pj.PJSUA_CALL_MEDIA_ACTIVE:
                 
-                # Get the audio media
                 audio_media = self.getAudioMedia(mi.index)
                 
-                if audio_media and self.account.audio_port:
+                if audio_media:
                     try:
-                        # Get the audio port from the account
-                        self.audio_port = self.account.audio_port
+                        if not self.audio_port:
+                            self.audio_port = AudioMediaPort(
+                                audio_bridge=self.audio_bridge,
+                                loop=self.account.loop,
+                                frame_time_ms=20,
+                                sample_rate=8000,
+                            )
                         
-                        # Ensure port is created (idempotent-ish)
+                        port_name = f"gemini_bridge_{id(self)}"
                         try:
-                            # Create the port with audio format if not already active
-                            # We can't easily check if it's created, so we try and catch
                             fmt = pj.MediaFormatAudio()
                             fmt.type = pj.PJMEDIA_TYPE_AUDIO
                             fmt.clockRate = self.audio_port.sample_rate
@@ -210,13 +219,13 @@ class SipCall(pj.Call):
                             fmt.bitsPerSample = 16
                             fmt.frameTimeUsec = self.audio_port.frame_time_ms * 1000
                             
-                            self.audio_port.createPort("gemini_bridge", fmt)
-                            logger.info("Created audio port 'gemini_bridge'")
+                            self.audio_port.createPort(port_name, fmt)
+                            logger.info(f"Created audio port '{port_name}'")
                         except pj.Error as e:
                             # 70015 = PJ_EEXISTS (Object already exists)
                             if e.status != 70015:
                                 raise e
-                            logger.debug("Audio port already exists, reusing")
+                            logger.debug(f"Audio port '{port_name}' already exists, reusing")
                         
                         # Connect audio: remote → our port → gemini
                         audio_media.startTransmit(self.audio_port)
@@ -226,7 +235,6 @@ class SipCall(pj.Call):
                         self._connected = True
                         logger.info("Audio media connected and transmitting")
                         
-                        # Notify account of call start (idempotent)
                         if self.account.on_call_started:
                             self.account.on_call_started(self)
                             
@@ -259,6 +267,7 @@ class SipAccount(pj.Account):
         self.loop = loop
         self.audio_port: Optional[AudioMediaPort] = None
         self.current_call: Optional[SipCall] = None
+        self.calls: dict[int, SipCall] = {}
         
         # Callbacks
         self.on_call_started: Optional[Callable[[SipCall], None]] = None
@@ -282,32 +291,21 @@ class SipAccount(pj.Account):
     
     def onIncomingCall(self, prm: pj.OnIncomingCallParam) -> None:
         """Called when an incoming call is received."""
-        # Create the call object first
-        call = SipCall(self, prm.callId)
+        call = SipCall(self, prm.callId, audio_bridge=self.audio_bridge, is_consult=False)
+        self.calls[id(call)] = call
         self.current_call = call
         
-        # Get caller info from the call
         try:
             call_info = call.getInfo()
             caller = call_info.remoteUri
             logger.info(f"Incoming call from: {caller}")
-        except Exception as e:
+        except Exception:
             logger.info(f"Incoming call (call_id: {prm.callId})")
         
-        # Create audio port for this call
-        self.audio_port = AudioMediaPort(
-            audio_bridge=self.audio_bridge,
-            loop=self.loop,
-            frame_time_ms=20,
-            sample_rate=8000,  # G.711 default
-        )
-        
-        # Auto-answer the call after a short delay
         call_prm = pj.CallOpParam()
         call_prm.statusCode = 200  # OK
         
         try:
-            # Small delay before answering (more natural)
             import time
             time.sleep(0.2)
             
@@ -514,18 +512,15 @@ class SipClient:
             return
 
         if cmd == "dial":
-            target = str(arg).strip()
+            target, bridge, is_consult = arg
+            target = str(target).strip()
             dest_uri = target if target.startswith("sip:") else f"sip:{target}@{self.config.server}"
-            logger.info(f"Placing outbound call to {dest_uri}")
+            logger.info(f"Placing outbound {'consult ' if is_consult else ''}call to {dest_uri}")
             try:
-                self._account.audio_port = AudioMediaPort(
-                    audio_bridge=self.audio_bridge,
-                    loop=self.loop,
-                    frame_time_ms=20,
-                    sample_rate=8000,
-                )
-                call = SipCall(self._account)
-                self._account.current_call = call
+                call = SipCall(self._account, audio_bridge=bridge, is_consult=is_consult)
+                self._account.calls[id(call)] = call
+                if not is_consult:
+                    self._account.current_call = call
                 call_prm = pj.CallOpParam(True)
                 call.makeCall(dest_uri, call_prm)
                 logger.info(f"Outbound call initiated -> {dest_uri}")
@@ -533,26 +528,63 @@ class SipClient:
                 logger.error(f"Failed to place outbound call to {dest_uri}: {e}")
 
         elif cmd == "hangup":
-            call = self._account.current_call
+            call = arg if isinstance(arg, SipCall) else self._account.current_call
             if call:
                 try:
                     call_prm = pj.CallOpParam()
                     call.hangup(call_prm)
-                    logger.info("Hangup sent for active call")
+                    logger.info("Hangup sent for call")
                 except Exception as e:
                     logger.error(f"Error hanging up call: {e}")
 
-    def make_call(self, target: str) -> None:
+        elif cmd == "hold":
+            call = arg
+            if isinstance(call, SipCall):
+                try:
+                    call.setHold(pj.CallOpParam())
+                    logger.info("Put call on hold")
+                except Exception as e:
+                    logger.error(f"Error putting call on hold: {e}")
+
+        elif cmd == "unhold":
+            call = arg
+            if isinstance(call, SipCall):
+                try:
+                    prm = pj.CallOpParam(True)
+                    prm.opt.flag = pj.PJSUA_CALL_UNHOLD
+                    call.reinvite(prm)
+                    logger.info("Resumed call from hold")
+                except Exception as e:
+                    logger.error(f"Error resuming call from hold: {e}")
+
+    def make_call(
+        self,
+        target: str,
+        audio_bridge: Optional[AudioBridge] = None,
+        is_consult: bool = False,
+    ) -> None:
         """Queue an outbound SIP call (thread-safe)."""
         if not self.is_registered:
             raise RuntimeError("SIP client is not registered")
-        if self.current_call and self.current_call._connected:
+        if not is_consult and self.current_call and self.current_call._connected:
             raise RuntimeError("A call is already active")
-        self._command_queue.put(("dial", target))
+        self._command_queue.put(("dial", (target, audio_bridge or self.audio_bridge, is_consult)))
+
+    def hangup_call(self, call: Optional[SipCall] = None) -> None:
+        """Queue hangup of a specific SIP call or the current call (thread-safe)."""
+        self._command_queue.put(("hangup", call))
 
     def hangup_current_call(self) -> None:
         """Queue hangup of the current SIP call (thread-safe)."""
-        self._command_queue.put(("hangup", None))
+        self.hangup_call(None)
+
+    def hold_call(self, call: SipCall) -> None:
+        """Put a SIP call on hold (thread-safe)."""
+        self._command_queue.put(("hold", call))
+
+    def unhold_call(self, call: SipCall) -> None:
+        """Resume a held SIP call (thread-safe)."""
+        self._command_queue.put(("unhold", call))
     
     @property
     def is_registered(self) -> bool:

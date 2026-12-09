@@ -28,12 +28,18 @@ class GeminiVoiceClient:
         config: GeminiConfig,
         audio_bridge: AudioBridge,
         on_interrupted: Optional[Callable[[], None]] = None,
+        on_hangup: Optional[Callable[[str], None]] = None,
+        on_consult: Optional[Callable[[str, str], Any]] = None,
+        allow_consult: bool = True,
         call_context: Optional[str] = None,
         initial_prompt: Optional[str] = None,
     ):
         self.config = config
         self.audio_bridge = audio_bridge
         self.on_interrupted = on_interrupted
+        self.on_hangup = on_hangup
+        self.on_consult = on_consult
+        self.allow_consult = allow_consult
         self.call_context = call_context
         self.initial_prompt = initial_prompt
         self._client: Optional[genai.Client] = None
@@ -66,7 +72,7 @@ class GeminiVoiceClient:
             system_instruction=types.Content(
                 parts=[types.Part(text="\n\n".join(instruction_parts))]
             ),
-            tools=[types.Tool(function_declarations=get_tool_declarations())],
+            tools=[types.Tool(function_declarations=get_tool_declarations(include_consult=self.allow_consult))],
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -217,7 +223,16 @@ class GeminiVoiceClient:
         logger.info(f"Gemini requested tool call: {name}({args}) [id={call_id}]")
 
         try:
-            result = await asyncio.to_thread(execute_tool, name, args)
+            if name == "end_call" and self.on_hangup:
+                reason = str(args.get("reason", "Conversation finished"))
+                self.on_hangup(reason)
+                result = "Call will disconnect shortly."
+            elif name == "consult_call" and self.on_consult:
+                target = str(args.get("target", "")).strip()
+                goal = str(args.get("goal", "")).strip()
+                result = await self.on_consult(target, goal)
+            else:
+                result = await asyncio.to_thread(execute_tool, name, args)
             response_payload = {"result": result}
         except Exception as e:
             logger.error(f"Tool execution error: {e}")
