@@ -88,9 +88,14 @@ class VoiceAssistantGateway:
         self._active_call_direction = "outbound" if self._pending_call_target else "inbound"
         self._active_call_goal = call_context
         try:
-            self._active_call_peer = self._pending_call_target or call.getInfo().remoteUri
+            remote_uri = call.getInfo().remoteUri
+            self._active_call_peer = self._pending_call_target or remote_uri
         except Exception:
+            remote_uri = ""
             self._active_call_peer = self._pending_call_target or "unknown"
+        if self._active_call_direction == "inbound" and remote_uri:
+            caller_note = f"Incoming call from: {remote_uri}. If a display name is shown, greet them naturally by name."
+            call_context = f"{caller_note}\n{call_context}" if call_context else caller_note
         self._pending_call_context = None
         self._pending_initial_prompt = None
         self._pending_call_target = None

@@ -210,7 +210,8 @@ def report_call_summary(direction: str, peer: str, goal: Optional[str], transcri
     lines.append("Transcript:")
     lines.extend(transcript)
     lines.append(
-        "\nPlease note the key outcome in memory and, if this was an important call or had a goal, "
+        "\nPlease note the key outcome in memory, remember any new caller Name <-> Extension mapping "
+        "from the peer header for future outbound calls, and if this was an important call or had a goal, "
         "briefly notify the user with the result."
     )
     summary_prompt = "\n".join(lines)
