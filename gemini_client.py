@@ -57,8 +57,11 @@ class GeminiVoiceClient:
             http_options={"api_version": "v1beta"},
         )
 
+    def _is_extended_thinking(self) -> bool:
+        return "extended-thinking" in self.config.model.lower()
+
     def _create_live_config(self) -> types.LiveConnectConfig:
-        """Create the Live API configuration for Gemini 3.8 Live."""
+        """Create the Live API configuration for Gemini 3.8 Live / Extended Thinking."""
         current_time = format_local_now()
         instruction_parts = [
             self.config.system_instruction,
@@ -67,20 +70,26 @@ class GeminiVoiceClient:
         if self.call_context:
             instruction_parts.append(f"Call instructions / goal:\n{self.call_context}")
 
-        return types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            system_instruction=types.Content(
+        tools: list[types.Tool] = [
+            types.Tool(function_declarations=get_tool_declarations(include_consult=self.allow_consult))
+        ]
+        if self.config.enable_google_search:
+            tools.append(types.Tool(google_search=types.GoogleSearch()))
+
+        cfg_kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "system_instruction": types.Content(
                 parts=[types.Part(text="\n\n".join(instruction_parts))]
             ),
-            tools=[types.Tool(function_declarations=get_tool_declarations(include_consult=self.allow_consult))],
-            speech_config=types.SpeechConfig(
+            "tools": tools,
+            "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name=self.config.voice_name
                     )
                 )
             ),
-            realtime_input_config=types.RealtimeInputConfig(
+            "realtime_input_config": types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     disabled=False,
                     start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
@@ -89,9 +98,15 @@ class GeminiVoiceClient:
                     silence_duration_ms=700,
                 )
             ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+        }
+
+        if self._is_extended_thinking():
+            level = self.config.thinking_level if self.config.thinking_level in ("low", "medium", "high") else "low"
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+
+        return types.LiveConnectConfig(**cfg_kwargs)
 
     async def start_session(self) -> None:
         """Start a new Gemini Live API session."""
@@ -268,16 +283,19 @@ class GeminiVoiceClient:
             response_payload = {"error": str(e)}
 
         if self._session and self._running:
-            fn_resp = types.FunctionResponse(
-                id=call_id,
-                name=name,
-                response=response_payload,
-                scheduling=(
+            resp_kwargs: dict[str, Any] = {
+                "id": call_id,
+                "name": name,
+                "response": response_payload,
+            }
+            # Function scheduling is supported on gemini-3.8-live, but NOT on extended-thinking
+            if not self._is_extended_thinking():
+                resp_kwargs["scheduling"] = (
                     types.FunctionResponseScheduling.SILENT
                     if name == "end_call"
                     else types.FunctionResponseScheduling.WHEN_IDLE
-                ),
-            )
+                )
+            fn_resp = types.FunctionResponse(**resp_kwargs)
             await self._session.send_tool_response(function_responses=[fn_resp])
             logger.info(f"Tool {name} result sent to Gemini")
 

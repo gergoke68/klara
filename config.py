@@ -45,8 +45,10 @@ class SipConfig:
 class GeminiConfig:
     """Google Gemini API settings."""
     api_key: str
-    model: str = "gemini-3.8-live"
+    model: str = "gemini-3.8-live-extended-thinking"
     voice_name: str = "Aoede"
+    thinking_level: str = "low"  # low | medium | high (used by gemini-3.8-live-extended-thinking)
+    enable_google_search: bool = True
     initial_greeting: str = (
         "A hívás most kapcsolódott. Kezdj pontosan ezzel a mondattal: "
         "'Szia, Klára vagyok a recepciós!'"
@@ -167,9 +169,11 @@ class Config:
         
         gemini = GeminiConfig(
             api_key=required["GEMINI_API_KEY"],
-            model=os.getenv("GEMINI_MODEL", "gemini-3.8-live"),
+            model=os.getenv("GEMINI_MODEL", "gemini-3.8-live-extended-thinking"),
             system_instruction=GeminiConfig.load_instruction(),
             voice_name=os.getenv("GEMINI_VOICE_NAME", "Aoede"),
+            thinking_level=os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low",
+            enable_google_search=os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in ("1", "true", "yes"),
             initial_greeting=os.getenv(
                 "INITIAL_GREETING",
                 "A hívás most kapcsolódott. Kezdj pontosan ezzel a mondattal: 'Szia, Klára vagyok a recepciós!'",

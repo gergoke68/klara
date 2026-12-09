@@ -76,9 +76,11 @@ services:
       - 'SIP_SERVER=${SIP_SERVER}'
       - 'SIP_PORT=${SIP_PORT:-5060}'
       - 'SIP_TRANSPORT=${SIP_TRANSPORT:-udp}'
-      # Gemini 3.8 Live Voice API
+      # Gemini 3.8 Live Voice API (extended thinking + Google Search)
       - 'GEMINI_API_KEY=${GEMINI_API_KEY}'
-      - 'GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-live}'
+      - 'GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-live-extended-thinking}'
+      - 'GEMINI_THINKING_LEVEL=${GEMINI_THINKING_LEVEL:-low}'
+      - 'GEMINI_ENABLE_SEARCH=${GEMINI_ENABLE_SEARCH:-true}'
       - 'GEMINI_VOICE_NAME=${GEMINI_VOICE_NAME:-Aoede}'
       # Bridge Klara -> Hermes (localhost-only)
       - 'HERMES_API_URL=http://127.0.0.1:8642'
